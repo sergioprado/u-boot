@@ -6884,6 +6884,116 @@ fdt         fdtmap                Extract the devicetree blob from the fdtmap
         err = stderr.getvalue()
         self.assertRegex(err, "Image 'image'.*missing bintools.*: openssl")
 
+    def testOpenSslBuildKeyArgsPem(self):
+        """Test _build_key_args with a regular PEM key file"""
+        openssl = bintool.Bintool.create('openssl')
+        args = openssl._build_key_args('/path/to/key.pem')
+        self.assertEqual(['-key', '/path/to/key.pem'], args)
+
+    def testOpenSslBuildKeyArgsPkcs11Provider(self):
+        """Test _build_key_args with a PKCS#11 URI when provider API is available"""
+        uri = 'pkcs11:token=mytoken;object=mykey'
+        openssl = bintool.Bintool.create('openssl')
+        with unittest.mock.patch.object(openssl, 'run_cmd',
+                                        return_value='pkcs11 provider'):
+            args = openssl._build_key_args(uri)
+        self.assertEqual(['-provider', 'default', '-provider', 'pkcs11',
+                          '-key', uri], args)
+
+    def testOpenSslBuildKeyArgsPkcs11Engine(self):
+        """Test _build_key_args with a PKCS#11 URI when only engine API is available"""
+        uri = 'pkcs11:token=mytoken;object=mykey'
+        openssl = bintool.Bintool.create('openssl')
+        with unittest.mock.patch.object(openssl, 'run_cmd', return_value=''):
+            args = openssl._build_key_args(uri)
+        self.assertEqual(['-engine', 'pkcs11', '-keyform', 'engine',
+                          '-key', uri], args)
+
+    def testOpenSslBuildKeyArgsPkcs11Pin(self):
+        """Test _build_key_args appends pin-value to URI when PKCS11_PIN is set"""
+        uri = 'pkcs11:token=mytoken;object=mykey'
+        openssl = bintool.Bintool.create('openssl')
+        with unittest.mock.patch.dict('os.environ', {'PKCS11_PIN': '1234'}):
+            with unittest.mock.patch.object(openssl, 'run_cmd',
+                                            return_value='pkcs11'):
+                args = openssl._build_key_args(uri)
+        self.assertIn(f'{uri}?pin-value=1234', args)
+
+    def testOpenSslBuildKeyArgsPkcs11PinExistingQuery(self):
+        """Test _build_key_args uses '&' separator when URI already has query params"""
+        uri = 'pkcs11:token=mytoken;object=mykey?module-path=/path/to/lib'
+        openssl = bintool.Bintool.create('openssl')
+        with unittest.mock.patch.dict('os.environ', {'PKCS11_PIN': '1234'}):
+            with unittest.mock.patch.object(openssl, 'run_cmd',
+                                            return_value='pkcs11'):
+                args = openssl._build_key_args(uri)
+        self.assertIn(f'{uri}&pin-value=1234', args)
+
+    def testOpenSslPkcs11UseProviderCached(self):
+        """Test that _pkcs11_use_provider caches its result after the first call"""
+        openssl = bintool.Bintool.create('openssl')
+        with unittest.mock.patch.object(openssl, 'run_cmd',
+                                        return_value='pkcs11') as mock_cmd:
+            result1 = openssl._pkcs11_use_provider()
+            result2 = openssl._pkcs11_use_provider()
+        self.assertTrue(result1)
+        self.assertTrue(result2)
+        mock_cmd.assert_called_once_with('list', '-providers')
+
+    def testOpenSslRunCmdPkcs11NoModule(self):
+        """Test _run_cmd_pkcs11 without a module just forwards to run_cmd"""
+        openssl = bintool.Bintool.create('openssl')
+        with unittest.mock.patch.object(openssl, 'run_cmd',
+                                        return_value='output') as mock_cmd:
+            result = openssl._run_cmd_pkcs11(None, 'version')
+        mock_cmd.assert_called_once_with('version')
+        self.assertEqual('output', result)
+
+    def testOpenSslRunCmdPkcs11WithModule(self):
+        """Test _run_cmd_pkcs11 passes module paths to run_cmd via extra_env"""
+        module = '/usr/lib/pkcs11/libsofthsm2.so'
+        openssl = bintool.Bintool.create('openssl')
+        with unittest.mock.patch.object(openssl, 'run_cmd',
+                                        return_value='output') as mock_cmd:
+            openssl._run_cmd_pkcs11(module, 'version')
+        mock_cmd.assert_called_once_with('version', extra_env={
+            'PKCS11_MODULE_PATH': module,
+            'PKCS11_PROVIDER_MODULE': module,
+        })
+
+    def testX509CertPkcs11(self):
+        """Test X509 certificate creation using a PKCS#11 URI instead of a key file"""
+        PKCS11_URI = 'pkcs11:token=test;object=mykey;type=private'
+        PKCS11_MODULE = '/usr/lib/pkcs11/libsofthsm2.so'
+        original = bintool.Bintool.run_cmd
+        signing_args = []
+
+        def fake_openssl(self_tool, *args, binary=False, extra_env=None):
+            if self_tool.name != 'openssl':
+                return original(self_tool, *args, binary=binary)
+            arg_list = list(args)
+            if arg_list == ['list', '-providers']:
+                return 'pkcs11 provider'
+            if '-out' in arg_list:
+                signing_args.extend(arg_list)
+                tools.write_file(arg_list[arg_list.index('-out') + 1],
+                                 b'\x00' * 32)
+            return ''
+
+        entry_args = {
+            'keyfile': self.TestFile('security/key.key'),
+            'pkcs11-uri': PKCS11_URI,
+            'pkcs11-module': PKCS11_MODULE,
+        }
+        with unittest.mock.patch.object(bintool.Bintool, 'run_cmd',
+                                        new=fake_openssl):
+            data = self._DoReadFileDtb('security/x509_cert.dts',
+                                       entry_args=entry_args)[0]
+        self.assertGreater(len(data), len(U_BOOT_DATA))
+        self.assertEqual(U_BOOT_DATA, data[-4:])
+        self.assertIn('-provider pkcs11', ' '.join(signing_args))
+        self.assertIn(PKCS11_URI, signing_args)
+
     def testPackRockchipTpl(self):
         """Test that an image with a Rockchip TPL binary can be created"""
         data = self._DoReadFile('vendor/rockchip_tpl.dts')
