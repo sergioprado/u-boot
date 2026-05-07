@@ -22,6 +22,11 @@ SHA_OIDS = {256:'2.16.840.1.101.3.4.2.1',
 class Entry_ti_secure_rom(Entry_x509_cert):
     """Entry containing a TI x509 certificate binary for images booted by ROM
 
+    This entry extends :class:`Entry_x509_cert` and chains through to its
+    ``ReadNode`` and ``GetCertificate`` via ``super()``. All properties of
+    ``Entry_x509_cert`` (notably ``x509-key-uri`` for HSM-based signing) are
+    therefore accepted in addition to those listed below.
+
     Properties / Entry arguments:
         - keyfile: Filename of file containing key to sign binary with
         - combined: boolean if device follows combined boot flow

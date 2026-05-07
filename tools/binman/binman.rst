@@ -2161,6 +2161,56 @@ BINMAN_INDIRS
     Sets the search path for input files used by binman by adding one or more
     `-I` arguments. See :ref:`External blobs`.
 
+BINMAN_X509_KEY_URI
+    URI of a key used to sign x509 certificate entries via an HSM instead of a
+    PEM key file on disk. When set, it is passed as ``-a x509-key-uri=<uri>``
+    to binman, which overrides the ``keyfile`` entry argument for all x509
+    certificate signing operations.
+
+    This only applies to x509 certificate entries (e.g. TI K3 secure boot). It
+    does not affect FIT image signing, which uses device tree properties such as
+    ``fit,engine`` and ``key-name-hint`` instead.
+
+    The URI is currently a PKCS#11 URI (RFC 7512). PKCS#11 signing requires
+    OpenSSL 3.x. The provider or engine and the PKCS#11 module must be
+    configured externally via an ``openssl.cnf`` file. Either rely on the
+    system default (``/etc/ssl/openssl.cnf``) or point to a custom file via
+    ``OPENSSL_CONF``.
+
+    Two URI forms are supported on OpenSSL 3.x:
+
+    1. Provider path (recommended) — requires the pkcs11 provider, e.g.
+       ``pkcs11-provider``::
+
+           make BINMAN_X509_KEY_URI="pkcs11:token=mytoken;object=mykey;type=private" \
+                OPENSSL_CONF=/path/to/openssl.cnf
+
+    2. Engine path — for setups where only an OpenSSL engine is available
+       (e.g. ``libengine-pkcs11-openssl``). Prefix the URI with
+       ``org.openssl.engine:<engine_name>:`` so OpenSSL 3.x's STORE API
+       routes it to the engine without requiring ``-engine``/``-keyform``
+       flags on the command line::
+
+           make BINMAN_X509_KEY_URI="org.openssl.engine:pkcs11:pkcs11:token=mytoken;object=mykey;type=private" \
+                OPENSSL_CONF=/path/to/openssl.cnf
+
+    OpenSSL 1.x engine usage is not supported transparently; users on
+    OpenSSL 1.x need to provide the engine flags through other means.
+
+    To run signing non-interactively, set the ``PKCS11_PIN`` environment
+    variable. Its value is appended to the URI as ``?pin-value=<pin>`` so the
+    PIN does not have to be embedded in ``BINMAN_X509_KEY_URI``::
+
+        PKCS11_PIN=1234 make BINMAN_X509_KEY_URI="pkcs11:..." \
+                             OPENSSL_CONF=/path/to/openssl.cnf
+
+    Note: ``PKCS11_PIN`` keeps the PIN out of the ``make`` command line and
+    shell history, but the PIN is still passed to ``openssl`` as part of the
+    URI on its command line, where it is visible via ``ps`` and may appear in
+    verbose build logs. For stronger isolation, configure the PIN inside
+    ``openssl.cnf`` under the pkcs11 provider section
+    (``pkcs11-module-token-pin``).
+
 BINMAN_TOOLPATHS
     Sets the search path for external tool used by binman by adding one or more
     `--toolpath` arguments. See :ref:`External tools`.

@@ -48,6 +48,11 @@ endAddress{unique_identifier} = FORMAT:HEX,OCT:{self.end_address:02x}
 class Entry_ti_secure(Entry_x509_cert):
     """Entry containing a TI x509 certificate binary
 
+    This entry extends :class:`Entry_x509_cert` and chains through to its
+    ``ReadNode`` and ``GetCertificate`` via ``super()``. All properties of
+    ``Entry_x509_cert`` (notably ``x509-key-uri`` for HSM-based signing) are
+    therefore accepted in addition to those listed below.
+
     Properties / Entry arguments:
         - content: List of phandles to entries to sign
         - keyfile: Filename of file containing key to sign binary with

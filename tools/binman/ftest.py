@@ -35,6 +35,7 @@ from dtoc import fdt
 from dtoc import fdt_util
 from binman.etype import fdtmap
 from binman.etype import image_header
+from binman.etype.x509_cert import Entry_x509_cert
 from binman.image import Image
 from u_boot_pylib import command
 from u_boot_pylib import terminal
@@ -6904,6 +6905,123 @@ fdt         fdtmap                Extract the devicetree blob from the fdtmap
                              entry_args=entry_args)
         err = stderr.getvalue()
         self.assertRegex(err, "Image 'image'.*missing bintools.*: openssl")
+
+    def testX509CertPkcs11(self):
+        """Test X509 certificate creation via PKCS#11 HSM using OpenSSL provider"""
+        openssl = bintool.Bintool.create('openssl')
+        self._CheckBintool(openssl)
+
+        softhsm2_util = bintool.Bintool.create('softhsm2_util')
+        self._CheckBintool(softhsm2_util)
+
+        pkcs11_tool = bintool.Bintool.create('pkcs11-tool')
+        self._CheckBintool(pkcs11_tool)
+
+        p11_kit = bintool.Bintool.create('p11-kit')
+        self._CheckBintool(p11_kit)
+
+        # Find the softhsm2 library path via p11-kit
+        p11_kit_config = configparser.ConfigParser()
+        p11_kit_config.read_string(tools.run('p11-kit', 'print-config'))
+        softhsm2_lib = p11_kit_config.get('softhsm2', 'module', fallback=None)
+        if softhsm2_lib is None:
+            self.skipTest('softhsm2 module not found in p11-kit config')
+
+        # Find the OpenSSL pkcs11 provider module via the modules dir
+        # reported by 'openssl version -m'. This handles multiarch paths
+        # like /usr/lib/x86_64-linux-gnu/ossl-modules on Debian/Ubuntu,
+        # which OPENSSLDIR does not point at.
+        m = re.search(r'MODULESDIR: "([^"]+)"',
+                      tools.run('openssl', 'version', '-m'))
+        pkcs11_provider = None
+        if m:
+            candidate = os.path.join(m.group(1), 'pkcs11.so')
+            if os.path.exists(candidate):
+                pkcs11_provider = candidate
+        if pkcs11_provider is None:
+            self.skipTest('OpenSSL pkcs11 provider module not found')
+
+        prefix = 'testX509CertPkcs11.'
+
+        # Set up SoftHSM2 token and key
+        softhsm2_conf_data = tools.read_file(self.TestFile('fit/softhsm2.conf'))
+        softhsm2_conf = self._MakeInputFile(f'{prefix}softhsm2.conf',
+                                            softhsm2_conf_data)
+        softhsm2_tokens_dir = self._MakeInputDir(f'{prefix}softhsm2.tokens')
+        with open(softhsm2_conf, 'a') as f:
+            f.write(f'directories.tokendir = {softhsm2_tokens_dir}\n')
+
+        # Write an openssl.cnf that loads the pkcs11 provider
+        openssl_cnf = self._MakeInputFile(f'{prefix}openssl.cnf', b'')
+        with open(openssl_cnf, 'w') as f:
+            f.write(f'''openssl_conf = openssl_init
+
+[openssl_init]
+providers = provider_sect
+
+[provider_sect]
+default = default_sect
+pkcs11 = pkcs11_sect
+
+[default_sect]
+activate = 1
+
+[pkcs11_sect]
+module = {pkcs11_provider}
+pkcs11-module-path = {softhsm2_lib}
+activate = 1
+''')
+
+        pin = '1234'
+        uri = 'pkcs11:token=x509-test;object=testkey;type=private'
+
+        with unittest.mock.patch.dict('os.environ',
+                                      {'SOFTHSM2_CONF': softhsm2_conf}):
+            tools.run('softhsm2-util', '--init-token', '--free',
+                      '--label', 'x509-test',
+                      '--pin', pin, '--so-pin', '000000')
+            # softhsm2-util cannot generate keys (only --import), so use
+            # pkcs11-tool to generate the RSA keypair directly in the token.
+            tools.run('pkcs11-tool', '--module', softhsm2_lib,
+                      '--token-label', 'x509-test', '--login', '--pin', pin,
+                      '--keypairgen', '--key-type', 'rsa:2048',
+                      '--label', 'testkey', '--id', '01')
+
+        entry_args = {
+            'keyfile': self.TestFile('security/key.key'),
+            'x509-key-uri': uri,
+        }
+        with unittest.mock.patch.dict('os.environ',
+                                      {'SOFTHSM2_CONF': softhsm2_conf,
+                                       'OPENSSL_CONF': openssl_cnf,
+                                       'PKCS11_PIN': pin}):
+            data = self._DoReadFileDtb('security/x509_cert.dts',
+                                       entry_args=entry_args)[0]
+
+        self.assertGreater(len(data), len(U_BOOT_DATA))
+        self.assertEqual(U_BOOT_DATA, data[-4:])
+
+        # Verify the produced bytes are a valid DER-encoded x509 certificate
+        cert_fname = tools.get_output_filename(f'{prefix}cert.der')
+        tools.write_file(cert_fname, data[:-len(U_BOOT_DATA)])
+        openssl.run_cmd('x509', '-in', cert_fname, '-inform', 'DER', '-noout')
+
+    def testX509CertPkcs11BuildKey(self):
+        """Test the PKCS#11 URI/PIN combiner used by x509_cert"""
+        uri = 'pkcs11:token=t;object=k;type=private'
+
+        # No PIN: URI returned unchanged
+        self.assertEqual(uri, Entry_x509_cert._build_pkcs11_key(uri, None))
+        self.assertEqual(uri, Entry_x509_cert._build_pkcs11_key(uri, ''))
+
+        # PIN appended with '?' when URI has no query
+        self.assertEqual(f'{uri}?pin-value=1234',
+                         Entry_x509_cert._build_pkcs11_key(uri, '1234'))
+
+        # PIN appended with '&' when URI already has '?'
+        uri_q = f'{uri}?module-name=softhsm2'
+        self.assertEqual(f'{uri_q}&pin-value=1234',
+                         Entry_x509_cert._build_pkcs11_key(uri_q, '1234'))
 
     def testPackRockchipTpl(self):
         """Test that an image with a Rockchip TPL binary can be created"""
