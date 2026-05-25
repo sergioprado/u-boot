@@ -35,6 +35,7 @@ from dtoc import fdt
 from dtoc import fdt_util
 from binman.etype import fdtmap
 from binman.etype import image_header
+from binman.etype.x509_cert import Entry_x509_cert
 from binman.image import Image
 from u_boot_pylib import command
 from u_boot_pylib import terminal
@@ -6904,6 +6905,97 @@ fdt         fdtmap                Extract the devicetree blob from the fdtmap
                              entry_args=entry_args)
         err = stderr.getvalue()
         self.assertRegex(err, "Image 'image'.*missing bintools.*: openssl")
+
+    def testX509CertPkcs11(self):
+        """Test X509 certificate signing via a PKCS#11 URI in keyfile"""
+        openssl = bintool.Bintool.create('openssl')
+        self._CheckBintool(openssl)
+
+        # Detect the OpenSSL pkcs11 provider. -provider asks OpenSSL to load
+        # the named provider, so the command succeeds only when the provider
+        # module is installed; this works regardless of OPENSSL_CONF state.
+        result = openssl.run_cmd_result('list', '-providers',
+                                        '-provider', 'pkcs11',
+                                        raise_on_error=False)
+        if result is None or result.return_code != 0:
+            self.skipTest('OpenSSL pkcs11 provider not available')
+
+        softhsm2_util = bintool.Bintool.create('softhsm2_util')
+        self._CheckBintool(softhsm2_util)
+
+        prefix = 'testX509CertPkcs11.'
+
+        # Per-test SoftHSM2 token store, isolated from the host config.
+        softhsm2_conf_data = tools.read_file(self.TestFile('fit/softhsm2.conf'))
+        softhsm2_conf = self._MakeInputFile(f'{prefix}softhsm2.conf',
+                                            softhsm2_conf_data)
+        softhsm2_tokens_dir = self._MakeInputDir(f'{prefix}softhsm2.tokens')
+        with open(softhsm2_conf, 'a') as f:
+            f.write(f'directories.tokendir = {softhsm2_tokens_dir}\n')
+
+        # Minimal in-tree openssl.cnf that loads the pkcs11 provider. It
+        # relies on the provider module living in OpenSSL's MODULESDIR and
+        # on softhsm2 being registered with p11-kit globally, both of
+        # which are the case on any system where pkcs11-provider and
+        # softhsm2 are installed normally.
+        openssl_conf = self.TestFile('fit/openssl_provider.conf')
+
+        pin = '1234'
+        token = 'x509-test'
+        key_label = 'testkey'
+
+        # rsa2048.key is already a PKCS#8 PEM, which is what
+        # softhsm2-util --import requires.
+        private_key = self.TestFile('fit/rsa2048.key')
+
+        with unittest.mock.patch.dict('os.environ',
+                                      {'SOFTHSM2_CONF': softhsm2_conf,
+                                       'OPENSSL_CONF': openssl_conf,
+                                       'PKCS11_PIN': pin}):
+            softhsm2_util.run_cmd('--init-token', '--free', '--label', token,
+                                  '--pin', pin, '--so-pin', '000000')
+            softhsm2_util.run_cmd('--import', private_key, '--token', token,
+                                  '--label', key_label, '--id', '01',
+                                  '--pin', pin)
+
+            uri = f'pkcs11:token={token};object={key_label};type=private'
+            entry_args = {
+                # 'keyfile' is set to a PKCS#11 URI rather than a filesystem
+                # path. binman forwards it to 'openssl -key', which resolves
+                # it via the pkcs11 provider configured in OPENSSL_CONF.
+                # PKCS11_PIN is appended to the URI by Entry_x509_cert before
+                # the openssl invocation, exercising _build_pkcs11_key().
+                'keyfile': uri,
+            }
+            data = self._DoReadFileDtb('security/x509_cert.dts',
+                                       entry_args=entry_args)[0]
+        self.assertEqual(U_BOOT_DATA, data[-4:])
+
+    def testX509CertBuildPkcs11Key(self):
+        """Test the Entry_x509_cert._build_pkcs11_key URI/PIN helper"""
+        build = Entry_x509_cert._build_pkcs11_key
+
+        # No PIN: URI returned unchanged
+        self.assertEqual(build('pkcs11:token=t;object=o;type=private', None),
+                         'pkcs11:token=t;object=o;type=private')
+        self.assertEqual(build('pkcs11:token=t', ''),
+                         'pkcs11:token=t')
+
+        # Simple PIN: '?' separator + percent-encoded value
+        self.assertEqual(build('pkcs11:token=t', '1234'),
+                         'pkcs11:token=t?pin-value=1234')
+
+        # URI already has '?': use '&' separator
+        self.assertEqual(build('pkcs11:token=t?foo=bar', '1234'),
+                         'pkcs11:token=t?foo=bar&pin-value=1234')
+
+        # PIN with reserved characters: percent-encoded per RFC 7512
+        self.assertEqual(build('pkcs11:token=t', 'a&b?c=d'),
+                         'pkcs11:token=t?pin-value=a%26b%3Fc%3Dd')
+
+        # PIN with space and '+': both percent-encoded
+        self.assertEqual(build('pkcs11:token=t', 'a b+c'),
+                         'pkcs11:token=t?pin-value=a%20b%2Bc')
 
     def testPackRockchipTpl(self):
         """Test that an image with a Rockchip TPL binary can be created"""

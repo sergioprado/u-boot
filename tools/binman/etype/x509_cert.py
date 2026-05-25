@@ -7,6 +7,7 @@
 
 from collections import OrderedDict
 import os
+import urllib.parse
 
 from binman.entry import EntryArg
 from binman.etype.collection import Entry_collection
@@ -19,7 +20,11 @@ class Entry_x509_cert(Entry_collection):
 
     Properties / Entry arguments:
         - content: List of phandles to entries to sign.
-        - keyfile: Filename of the PEM key file used to sign the binary.
+        - keyfile: Filename of the PEM key file used to sign the binary, or
+            a PKCS#11 URI (RFC 7512) referring to a key stored in an HSM,
+            e.g. ``pkcs11:token=mytoken;object=mykey;type=private``. See
+            ``BINMAN_X509_KEY_URI`` in the binman documentation for the
+            full setup.
         - cert-ca: Common Name (CN) embedded in the certificate. Used when
             generating a generic x509 certificate.
         - cert-revision-int: Integer certificate revision number. Used when
@@ -88,6 +93,15 @@ class Entry_x509_cert(Entry_collection):
         if input_data is None:
             return None
 
+        # When keyfile is a PKCS#11 URI and PKCS11_PIN is set, append the
+        # PIN to the URI so signing runs non-interactively. The preferred
+        # way to deliver a PIN is to configure pkcs11-module-token-pin in
+        # openssl.cnf; PKCS11_PIN is the convenience fallback.
+        key_fname = self.key_fname
+        pin = os.environ.get('PKCS11_PIN')
+        if pin and 'pkcs11:' in key_fname:
+            key_fname = self._build_pkcs11_key(key_fname, pin)
+
         uniq = self.GetUniqueName()
         output_fname = tools.get_output_filename('cert.%s' % uniq)
         input_fname = tools.get_output_filename('input.%s' % uniq)
@@ -98,7 +112,7 @@ class Entry_x509_cert(Entry_collection):
             stdout = self.openssl.x509_cert(
                 cert_fname=output_fname,
                 input_fname=input_fname,
-                key_fname=self.key_fname,
+                key_fname=key_fname,
                 cn=self._cert_ca,
                 revision=self._cert_rev,
                 config_fname=config_fname)
@@ -106,7 +120,7 @@ class Entry_x509_cert(Entry_collection):
             stdout = self.openssl.x509_cert_sysfw(
                 cert_fname=output_fname,
                 input_fname=input_fname,
-                key_fname=self.key_fname,
+                key_fname=key_fname,
                 config_fname=config_fname,
                 sw_rev=self.sw_rev,
                 req_dist_name_dict=self.req_dist_name,
@@ -115,7 +129,7 @@ class Entry_x509_cert(Entry_collection):
             stdout = self.openssl.x509_cert_rom(
                 cert_fname=output_fname,
                 input_fname=input_fname,
-                key_fname=self.key_fname,
+                key_fname=key_fname,
                 config_fname=config_fname,
                 sw_rev=self.sw_rev,
                 req_dist_name_dict=self.req_dist_name,
@@ -130,7 +144,7 @@ class Entry_x509_cert(Entry_collection):
             stdout = self.openssl.x509_cert_rom_combined(
                 cert_fname=output_fname,
                 input_fname=input_fname,
-                key_fname=self.key_fname,
+                key_fname=key_fname,
                 config_fname=config_fname,
                 sw_rev=self.sw_rev,
                 req_dist_name_dict=self.req_dist_name,
@@ -176,3 +190,16 @@ class Entry_x509_cert(Entry_collection):
     def AddBintools(self, btools):
         super().AddBintools(btools)
         self.openssl = self.AddBintool(btools, 'openssl')
+
+    @staticmethod
+    def _build_pkcs11_key(uri, pin):
+        """Append pin-value to a PKCS#11 URI when a PIN is provided.
+
+        The PIN is percent-encoded per RFC 7512. Uses '&' as separator if
+        the URI already contains '?', else '?'. Returns the URI unchanged
+        when pin is None or empty.
+        """
+        if not pin:
+            return uri
+        sep = '&' if '?' in uri else '?'
+        return f'{uri}{sep}pin-value={urllib.parse.quote(pin, safe="")}'
