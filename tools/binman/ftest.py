@@ -623,6 +623,41 @@ class TestFunctional(unittest.TestCase):
         """
         return self._DoReadFileDtb(fname, use_real_dtb)[0]
 
+    def _SetupSoftHSM(self, prefix, pin, private_key, pkey_label):
+        """Set up a SoftHSM2 token holding a private key
+
+        The token store is private to the calling test, so it does not touch
+        the host configuration. The test is skipped if softhsm2-util is
+        missing.
+
+        Args:
+            prefix (str): Prefix for the temporary files to create
+            pin (str): User PIN to set on the token
+            private_key (str): Filename of the private key to import
+            pkey_label (str): Label to give to the imported private key
+
+        Returns:
+            str: Filename of the configuration to use as SOFTHSM2_CONF
+        """
+        softhsm2_util = bintool.Bintool.create('softhsm2_util')
+        self._CheckBintool(softhsm2_util)
+
+        data = tools.read_file(self.TestFile('fit/softhsm2.conf'))
+        softhsm2_conf = self._MakeInputFile(f'{prefix}softhsm2.conf', data)
+        softhsm2_tokens_dir = self._MakeInputDir(f'{prefix}softhsm2.tokens')
+        with open(softhsm2_conf, 'a') as f:
+            f.write(f'directories.tokendir = {softhsm2_tokens_dir}\n')
+
+        with unittest.mock.patch.dict('os.environ',
+                                      {'SOFTHSM2_CONF': softhsm2_conf}):
+            softhsm2_util.run_cmd('--init-token', '--free', '--label',
+                                  'U-Boot token', '--pin', pin,
+                                  '--so-pin', '222222')
+            softhsm2_util.run_cmd('--import', private_key, '--token',
+                                  'U-Boot token', '--label', pkey_label,
+                                  '--id', '999999', '--pin', pin)
+        return softhsm2_conf
+
     @classmethod
     def _MakeInputFile(cls, fname, contents):
         """Create a new test input file, creating directories as needed
@@ -6970,6 +7005,101 @@ fdt         fdtmap                Extract the devicetree blob from the fdtmap
                              entry_args=entry_args)
         err = stderr.getvalue()
         self.assertRegex(err, "Image 'image'.*missing bintools.*: openssl")
+
+    def testX509CertKeyfile(self):
+        """Test that the keyfile entry arg overrides the keyfile property"""
+        # The keyfile property in this image description names a file which
+        # does not exist, so signing fails when there is no entry arg
+        with self.assertRaises(ValueError) as e:
+            self._DoReadFileDtb('security/x509_cert_keyfile.dts')
+        self.assertIn('keyfile-from-dts.key', str(e.exception))
+
+        # With the entry arg present, the key it names is used instead
+        entry_args = {
+            'keyfile': self.TestFile('security/key.key'),
+        }
+        data = self._DoReadFileDtb('security/x509_cert_keyfile.dts',
+                                   entry_args=entry_args)[0]
+        self.assertEqual(U_BOOT_DATA, data[-len(U_BOOT_DATA):])
+
+    def _CheckOpensslProvider(self, provider):
+        """Skip the current test if an OpenSSL provider is missing
+
+        Args:
+            provider (str): Name of the provider, e.g. 'pkcs11'
+        """
+        openssl = bintool.Bintool.create('openssl')
+        self._CheckBintool(openssl)
+
+        # '-provider' asks OpenSSL to load the named provider, so this succeeds
+        # only when the provider module is installed, whatever OPENSSL_CONF
+        # happens to point at
+        result = openssl.run_cmd_result('list', '-providers', '-provider',
+                                        provider, raise_on_error=False)
+        if result is None or result.return_code != 0:
+            self.skipTest(f'OpenSSL {provider} provider not available')
+
+    def _CheckOpensslEngine(self, engine):
+        """Skip the current test if a key URI cannot name an OpenSSL engine
+
+        Args:
+            engine (str): ID of the engine, e.g. 'pkcs11'
+        """
+        openssl = bintool.Bintool.create('openssl')
+        self._CheckBintool(openssl)
+
+        # The org.openssl.engine: scheme needs OpenSSL 3.x, which is also the
+        # first version able to list providers
+        for args in ['list', '-providers'], ['engine', engine]:
+            result = openssl.run_cmd_result(*args, raise_on_error=False)
+            if result is None or result.return_code != 0:
+                self.skipTest(f'OpenSSL {engine} engine not available')
+
+    def _CheckX509CertPkcs11(self, prefix, conf, keyfile, pin, pkey_label):
+        """Check signing an X509 certificate with a key held in a token
+
+        Args:
+            prefix (str): Prefix for the temporary files to create
+            conf (str): OpenSSL configuration to use, in the test directory
+            keyfile (str): PKCS#11 URI to pass as the 'keyfile' entry argument
+            pin (str): User PIN to set on the token
+            pkey_label (str): Label to give to the private key in the token
+        """
+        private_key = os.path.join(self._indir, f'{prefix}key')
+        openssl = bintool.Bintool.create('openssl')
+        openssl.run_cmd('genpkey', '-algorithm', 'RSA', '-pkeyopt',
+                        'rsa_keygen_bits:2048', '-out', private_key)
+        softhsm2_conf = self._SetupSoftHSM(prefix, pin, private_key,
+                                           pkey_label)
+
+        # Make sure the private key can only be accessed through the token
+        os.remove(private_key)
+
+        with unittest.mock.patch.dict('os.environ',
+                                      {'OPENSSL_CONF': self.TestFile(conf),
+                                       'SOFTHSM2_CONF': softhsm2_conf}):
+            data = self._DoReadFileDtb('security/x509_cert.dts',
+                                       entry_args={'keyfile': keyfile})[0]
+        self.assertEqual(U_BOOT_DATA, data[-len(U_BOOT_DATA):])
+
+    def testX509CertPkcs11(self):
+        """Test X509 certificate signing with a key stored in an HSM"""
+        self._CheckOpensslProvider('pkcs11')
+        self._CheckX509CertPkcs11(
+            'testX509CertPkcs11.', 'fit/openssl_provider.conf',
+            'pkcs11:token=U-Boot%20token;object=x509_key;type=private'
+            '?pin-value=1234', '1234', 'x509_key')
+
+    def testX509CertPkcs11Engine(self):
+        """Test signing with a key in an HSM through the pkcs11 engine"""
+        self._CheckOpensslEngine('pkcs11')
+
+        # fit/openssl.conf sets another PIN, which the one in the URI overrides
+        self._CheckX509CertPkcs11(
+            'testX509CertPkcs11Engine.', 'fit/openssl.conf',
+            'org.openssl.engine:pkcs11:'
+            'pkcs11:token=U-Boot%20token;object=x509_engine_key;type=private'
+            '?pin-value=2345', '2345', 'x509_engine_key')
 
     def testPackRockchipTpl(self):
         """Test that an image with a Rockchip TPL binary can be created"""
