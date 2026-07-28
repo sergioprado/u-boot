@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-2.0+
+
+/dts-v1/;
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+
+	binman {
+		x509-cert {
+			cert-ca = "IOT2050 Firmware Signature";
+			cert-revision-int = <0>;
+			/*
+			 * Deliberately names a file which does not exist, so
+			 * that a test can tell whether this property or the
+			 * 'keyfile' entry argument was used
+			 */
+			keyfile = "keyfile-from-dts.key";
+			content = <&u_boot>;
+		};
+
+		u_boot: u-boot {
+		};
+	};
+};

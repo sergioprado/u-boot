@@ -6905,6 +6905,102 @@ fdt         fdtmap                Extract the devicetree blob from the fdtmap
         err = stderr.getvalue()
         self.assertRegex(err, "Image 'image'.*missing bintools.*: openssl")
 
+    def testX509CertKeyfile(self):
+        """Test that the keyfile entry arg overrides the keyfile property"""
+        # The keyfile property in this image description names a file which
+        # does not exist, so signing fails when there is no entry arg
+        with self.assertRaises(ValueError) as e:
+            self._DoReadFileDtb('security/x509_cert_keyfile.dts')
+        self.assertIn('keyfile-from-dts.key', str(e.exception))
+
+        # With the entry arg present, the key it names is used instead
+        entry_args = {
+            'keyfile': self.TestFile('security/key.key'),
+        }
+        data = self._DoReadFileDtb('security/x509_cert_keyfile.dts',
+                                   entry_args=entry_args)[0]
+        self.assertEqual(U_BOOT_DATA, data[-4:])
+
+    def _CheckPkcs11Provider(self):
+        """Skip the current test if the OpenSSL pkcs11 provider is missing"""
+        openssl = bintool.Bintool.create('openssl')
+        self._CheckBintool(openssl)
+
+        # '-provider pkcs11' asks OpenSSL to load the named provider, so this
+        # succeeds only when the provider module is installed, whatever
+        # OPENSSL_CONF happens to point at
+        result = openssl.run_cmd_result('list', '-providers', '-provider',
+                                        'pkcs11', raise_on_error=False)
+        if result is None or result.return_code != 0:
+            self.skipTest('OpenSSL pkcs11 provider not available')
+
+    def _SetupPkcs11Token(self, prefix, token, key_label, pin):
+        """Set up a SoftHSM2 token holding the test signing key
+
+        Creates a SoftHSM2 configuration and token store private to the
+        calling test, then imports the in-tree test key into a fresh token.
+
+        Args:
+            prefix (str): Prefix for the temporary files to create
+            token (str): Label of the token to create
+            key_label (str): Label to give to the imported private key
+            pin (str): User PIN to set on the token
+
+        Returns:
+            dict: Environment variables which make both the token and the
+                OpenSSL pkcs11 provider visible to openssl
+        """
+        softhsm2_util = bintool.Bintool.create('softhsm2_util')
+        self._CheckBintool(softhsm2_util)
+
+        # Per-test SoftHSM2 token store, isolated from the host configuration
+        data = tools.read_file(self.TestFile('fit/softhsm2.conf'))
+        softhsm2_conf = self._MakeInputFile(f'{prefix}softhsm2.conf', data)
+        softhsm2_tokens_dir = self._MakeInputDir(f'{prefix}softhsm2.tokens')
+        with open(softhsm2_conf, 'a') as f:
+            f.write(f'directories.tokendir = {softhsm2_tokens_dir}\n')
+
+        # Minimal in-tree openssl.cnf which activates the pkcs11 provider. It
+        # relies on the provider module living in OpenSSL's MODULESDIR and on
+        # softhsm2 being registered with p11-kit globally, both of which hold
+        # when pkcs11-provider and softhsm2 are installed normally.
+        env = {'SOFTHSM2_CONF': softhsm2_conf,
+               'OPENSSL_CONF': self.TestFile('fit/openssl_provider.conf')}
+
+        # rsa2048.key is already a PKCS#8 PEM, which is what
+        # 'softhsm2-util --import' requires
+        private_key = self.TestFile('fit/rsa2048.key')
+        with unittest.mock.patch.dict('os.environ', env):
+            softhsm2_util.run_cmd('--init-token', '--free', '--label', token,
+                                  '--pin', pin, '--so-pin', '000000')
+            softhsm2_util.run_cmd('--import', private_key, '--token', token,
+                                  '--label', key_label, '--id', '01',
+                                  '--pin', pin)
+        return env
+
+    def testX509CertPkcs11(self):
+        """Test X509 certificate signing with a key stored in an HSM"""
+        self._CheckPkcs11Provider()
+
+        token = 'x509-test'
+        key_label = 'testkey'
+        pin = '1234'
+        env = self._SetupPkcs11Token('testX509CertPkcs11.', token, key_label,
+                                     pin)
+
+        # 'keyfile' is a PKCS#11 URI rather than a filesystem path. binman
+        # passes it to 'openssl -key', which resolves it through the pkcs11
+        # provider activated by OPENSSL_CONF. The PIN is carried by the URI
+        # itself, so signing runs without any further configuration.
+        entry_args = {
+            'keyfile': (f'pkcs11:token={token};object={key_label};'
+                        f'type=private?pin-value={pin}'),
+        }
+        with unittest.mock.patch.dict('os.environ', env):
+            data = self._DoReadFileDtb('security/x509_cert.dts',
+                                       entry_args=entry_args)[0]
+        self.assertEqual(U_BOOT_DATA, data[-4:])
+
     def testPackRockchipTpl(self):
         """Test that an image with a Rockchip TPL binary can be created"""
         data = self._DoReadFile('vendor/rockchip_tpl.dts')

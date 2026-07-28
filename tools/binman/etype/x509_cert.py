@@ -19,7 +19,9 @@ class Entry_x509_cert(Entry_collection):
 
     Properties / Entry arguments:
         - content: List of phandles to entries to sign.
-        - keyfile: Filename of the PEM key file used to sign the binary.
+        - keyfile: Key used to sign the binary. This is either the filename of
+            a PEM key file on disk, or a PKCS#11 URI naming a key stored in a
+            hardware security module. See :ref:`SigningX509Hsm`.
         - cert-ca: Common Name (CN) embedded in the certificate. Used when
             generating a generic x509 certificate.
         - cert-revision-int: Integer certificate revision number. Used when
