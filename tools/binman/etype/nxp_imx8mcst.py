@@ -80,7 +80,11 @@ class Entry_nxp_imx8mcst(Entry_nxp_imxcst):
         self.loader_address = fdt_util.GetInt(self._node, 'nxp,loader-address')
         self.srk_index = os.getenv(
             'SRK_INDEX', fdt_util.GetInt(self._node, 'nxp,srk-index', 0))
-        self.fast_auth = fdt_util.GetBool(self._node, 'nxp,fast-auth')
+        fast_auth = os.getenv('FAST_AUTH')
+        if fast_auth is not None:
+            self.fast_auth = fast_auth == '1'
+        else:
+            self.fast_auth = fdt_util.GetBool(self._node, 'nxp,fast-auth')
         if not self.fast_auth:
             self.csf_crt = os.getenv(
                 'CSF_KEY', fdt_util.GetString(self._node, 'nxp,csf-crt',

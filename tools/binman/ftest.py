@@ -8252,6 +8252,55 @@ fdt         fdtmap                Extract the devicetree blob from the fdtmap
         config.read(cfg_fname)
         self.assertEqual('2', config['Install SRK']['Source index'])
 
+    def _ReadNxpImx8mCSTConfig(self):
+        """Read the CST configuration file written by nxp-imx8mcst
+
+        Returns:
+            configparser.ConfigParser: Parsed configuration
+        """
+        cfg_fname = glob.glob(
+            tools.get_output_filename('nxp.csf-config-txt.*'))[0]
+        config = configparser.ConfigParser()
+        config.optionxform = str
+        config.read(cfg_fname)
+        return config
+
+    def testNxpImx8mCSTFastAuthEnv(self):
+        """Test that FAST_AUTH=1 enables fast authentication"""
+        ivt_data = struct.pack('<I', 0x412000d1)
+        ivt_data += b'\x00' * 20
+        ivt_data += struct.pack('<I', 0)
+        ivt_data += b'\x00' * 36
+        self._MakeInputFile('imx8m-ivt.bin', ivt_data)
+        with unittest.mock.patch.dict('os.environ', {'FAST_AUTH': '1'}):
+            with terminal.capture() as (_, stderr):
+                self._DoTestFile('vendor/nxp_imx8_csf.dts',
+                                 force_missing_bintools='cst')
+        err = stderr.getvalue()
+        self.assertRegex(err, "Image 'image'.*missing bintools.*: cst")
+
+        config = self._ReadNxpImx8mCSTConfig()
+        self.assertIn('Install NOCAK', config)
+        self.assertNotIn('Install CSFK', config)
+        self.assertNotIn('Install Key', config)
+
+    def testNxpImx8mCSTFastAuthEnvDisable(self):
+        """Test that FAST_AUTH=0 overrides the nxp,fast-auth property"""
+        fit_data = struct.pack('<I', 0xedfe0dd0)
+        fit_data += b'\x00' * 60
+        self._MakeInputFile('imx8m-fit.bin', fit_data)
+        with unittest.mock.patch.dict('os.environ', {'FAST_AUTH': '0'}):
+            with terminal.capture() as (_, stderr):
+                self._DoTestFile('vendor/nxp_imx8_csf_fast_auth.dts',
+                                 force_missing_bintools='cst')
+        err = stderr.getvalue()
+        self.assertRegex(err, "Image 'image'.*missing bintools.*: cst")
+
+        config = self._ReadNxpImx8mCSTConfig()
+        self.assertNotIn('Install NOCAK', config)
+        self.assertIn('Install CSFK', config)
+        self.assertIn('Install Key', config)
+
     def testNxpImx8mCSTBintool(self):
         """Test the cst bintool run() and fetch() methods"""
         cst = bintool.Bintool.create('cst')

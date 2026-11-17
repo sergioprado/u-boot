@@ -180,7 +180,7 @@ Note that environment variables override DT properties.
 +--------------------+-------------+------------------------------------------------------------------+
 | nxp,img-crt        | IMG_KEY     | full path to the IMG Key IMG1_1_sha256_4096_65537_v3_usr_crt.pem |
 +--------------------+-------------+------------------------------------------------------------------+
-| nxp,fast-auth      |             | enable fast authentication method                                |
+| nxp,fast-auth      | FAST_AUTH   | enable fast authentication method (FAST_AUTH=1)                  |
 +--------------------+-------------+------------------------------------------------------------------+
 | nxp,srk-crt        | SRK_KEY     | full path to the SRK Key SRK1_sha256_4096_65537_v3_ca_crt.pem    |
 +--------------------+-------------+------------------------------------------------------------------+
